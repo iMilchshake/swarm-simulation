@@ -16,6 +16,10 @@ const TARGET_MARKER_ALPHA: f32 = 0.50;
 const CENTER_MARKER_RADIUS: f32 = 4.0;
 const SWARM_OVERLAY_ALPHA: f32 = 0.25;
 const SWARM_LINE_WIDTH: f32 = 1.0;
+const SPEED_GAUGE_LENGTH: f32 = 100.0;
+const SPEED_GOAL_BAR_HALF_LENGTH: f32 = 6.0;
+const SPEED_GOAL_BAR_WIDTH: f32 = 2.0;
+const SPEED_ACTUAL_MARKER_RADIUS: f32 = 3.0;
 
 pub fn draw_ship(ship: &Ship, color: Color) {
     let pos = ship.pos;
@@ -70,7 +74,10 @@ pub fn draw_swarm(swarm: &Swarm, color: Color) {
     for (ship, _) in &swarm.ships {
         draw_ship(ship, color);
     }
+}
 
+/// Target marker, vision range, center marker and center-to-target line
+pub fn draw_swarm_debug(swarm: &Swarm, color: Color) {
     draw_circle(
         swarm.target_pos.x,
         swarm.target_pos.y,
@@ -103,6 +110,36 @@ pub fn draw_swarm(swarm: &Swarm, color: Color) {
         SWARM_LINE_WIDTH,
         overlay,
     );
+
+    draw_speed_gauge(swarm, color);
+}
+
+/// Speed gauge along the center→target line, measured from the center:
+/// a cross bar at the goal speed and a dot at the actual speed,
+/// `SPEED_GAUGE_LENGTH` corresponds to max ship speed.
+fn draw_speed_gauge(swarm: &Swarm, color: Color) {
+    let Some((ship, _)) = swarm.ships.first() else {
+        return;
+    };
+    let dir = (swarm.target_pos - swarm.center).normalize_or_zero();
+    if dir == Vec2::ZERO {
+        return;
+    }
+
+    let goal = swarm.center + dir * swarm.speed_factor * SPEED_GAUGE_LENGTH;
+    let actual_ratio = swarm.velocity.length() / ship.config.max_speed;
+    let actual = swarm.center + dir * actual_ratio * SPEED_GAUGE_LENGTH;
+
+    let bar = dir.perp() * SPEED_GOAL_BAR_HALF_LENGTH;
+    draw_line(
+        goal.x - bar.x,
+        goal.y - bar.y,
+        goal.x + bar.x,
+        goal.y + bar.y,
+        SPEED_GOAL_BAR_WIDTH,
+        color,
+    );
+    draw_circle(actual.x, actual.y, SPEED_ACTUAL_MARKER_RADIUS, color);
 }
 
 pub fn draw_background_cover(texture: &Texture2D, aspect_ratio: f32) {

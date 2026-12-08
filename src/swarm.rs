@@ -8,6 +8,10 @@ use crate::ship::{Ship, ShipConfig, ShipId};
 use crate::simulation::Bounds;
 
 const GOLDEN_ANGLE: f32 = 2.399_963_1;
+/// Speed factor for chasing and fleeing
+const FULL_SPEED_FACTOR: f32 = 1.0;
+/// Below this speed an idle swarm heads for the map center instead
+const MIN_CRUISE_HEADING_SPEED: f32 = 0.1;
 
 pub type SwarmId = u32;
 
@@ -56,6 +60,12 @@ pub struct SwarmConfig {
 
     /// other swarms must be at least this much smaller to be considered prey
     pub prey_size_difference: u32,
+
+    /// fraction of max speed used when idle and roaming
+    pub cruise_speed_factor: f32,
+
+    /// how much the speed factor drops per tick when slowing down to cruise
+    pub slow_down_rate: f32,
 }
 
 impl Default for SwarmConfig {
@@ -73,6 +83,8 @@ impl Default for SwarmConfig {
             wall_margin: 50.0,
             velocity_penalty_strength: 0.3,
             prey_size_difference: 5,
+            cruise_speed_factor: 0.4,
+            slow_down_rate: 0.005,
         }
     }
 }
@@ -91,11 +103,17 @@ pub struct Swarm {
     pub config: Rc<SwarmConfig>,
     /// Mean ship velocity per tick, used for momentum penalty
     pub velocity: Vec2,
+    /// fraction of max ship speed the swarm currently aims for
+    pub speed_factor: f32,
+    /// speed factor of the current decision, `speed_factor` eases down towards it
+    target_speed_factor: f32,
 }
 
 #[derive(Debug)]
 pub struct SwarmDecision {
     pub target: Vec2,
+    /// idle roaming at reduced speed
+    pub cruising: bool,
 }
 
 impl Swarm {
@@ -129,6 +147,8 @@ impl Swarm {
             direction: 0.0,
             config: swarm_config,
             velocity: Vec2::ZERO,
+            speed_factor: FULL_SPEED_FACTOR,
+            target_speed_factor: FULL_SPEED_FACTOR,
         }
     }
 
@@ -148,6 +168,25 @@ impl Swarm {
         for (ship, relative_pos) in &mut self.ships {
             ship.set_target(pos + *relative_pos);
         }
+    }
+
+    /// Head for the decided target at the speed matching the decision
+    pub fn apply(&mut self, decision: SwarmDecision) {
+        self.set_target(decision.target);
+        self.target_speed_factor = if decision.cruising {
+            self.config.cruise_speed_factor
+        } else {
+            FULL_SPEED_FACTOR
+        };
+    }
+
+    /// Move all ships in the given direction at their max speed
+    pub fn launch(&mut self, direction: Vec2) {
+        for (ship, _) in &mut self.ships {
+            ship.vel = direction * ship.config.max_speed;
+        }
+        let count = self.ships.len().max(1) as f32;
+        self.velocity = self.ships.iter().map(|(s, _)| s.vel).sum::<Vec2>() / count;
     }
 
     /// Each ship locks onto the nearest enemy in aim_range, fires after a
@@ -185,8 +224,13 @@ impl Swarm {
         let accel_factor =
             (1.0 - occupancy_ratio) + (self.config.min_accel_factor * occupancy_ratio);
 
+        // lower the speed cap gradually, the ships' braking would be too abrupt;
+        // raise it at once, the ships' acceleration limit already smooths that
+        self.speed_factor =
+            (self.speed_factor - self.config.slow_down_rate).max(self.target_speed_factor);
+
         for (ship, _) in &mut self.ships {
-            ship.movement(accel_factor);
+            ship.movement(accel_factor, self.speed_factor);
         }
     }
 
@@ -228,7 +272,7 @@ impl Swarm {
         }
 
         if has_threat {
-            let mut repulsion = RepulsionMap::new();
+            let mut repulsion = self.wall_repulsion(bounds);
 
             for (enemy, dist) in nearby_swarms {
                 if self.is_threat(enemy) {
@@ -240,29 +284,68 @@ impl Swarm {
                     repulsion.add_repulsor(angle, strength, config.enemy_sigma);
                 }
             }
-            repulsion.add_wall_repulsion(
-                self.center,
-                bounds,
-                config.wall_detect_range,
-                config.wall_sigma,
-            );
             repulsion.add_velocity_penalty(
                 self.velocity,
                 config.velocity_penalty_strength,
                 config.velocity_sigma,
             );
 
-            let best_angle = repulsion.best_angle();
-            let flee_dir = Vec2::from_angle(best_angle);
-            let target = bounds.clamp_with_margin(
-                self.center + flee_dir * config.flee_distance,
-                config.wall_margin,
-            );
-
-            Some(SwarmDecision { target })
+            Some(SwarmDecision {
+                target: self.target_along(&repulsion, bounds),
+                cruising: false,
+            })
+        } else if let Some(target) = chase_target {
+            Some(SwarmDecision {
+                target,
+                cruising: false,
+            })
+        } else if bounds.contains(self.center) {
+            Some(self.cruise(bounds))
         } else {
-            chase_target.map(|target| SwarmDecision { target })
+            None
         }
+    }
+
+    /// Roam ahead along the current heading, steering away from walls
+    fn cruise(&self, bounds: &Bounds) -> SwarmDecision {
+        let heading = if self.velocity.length() > MIN_CRUISE_HEADING_SPEED {
+            self.velocity
+        } else {
+            bounds.center() - self.center
+        };
+
+        let mut repulsion = self.wall_repulsion(bounds);
+        // negative repulsion attracts towards the heading
+        repulsion.add_repulsor(
+            heading.to_angle(),
+            -self.config.velocity_penalty_strength,
+            self.config.velocity_sigma,
+        );
+
+        SwarmDecision {
+            target: self.target_along(&repulsion, bounds),
+            cruising: true,
+        }
+    }
+
+    fn wall_repulsion(&self, bounds: &Bounds) -> RepulsionMap {
+        let mut repulsion = RepulsionMap::new();
+        repulsion.add_wall_repulsion(
+            self.center,
+            bounds,
+            self.config.wall_detect_range,
+            self.config.wall_sigma,
+        );
+        repulsion
+    }
+
+    /// Point at flee distance in the best direction, kept inside the bounds
+    fn target_along(&self, repulsion: &RepulsionMap, bounds: &Bounds) -> Vec2 {
+        let dir = Vec2::from_angle(repulsion.best_angle());
+        bounds.clamp_with_margin(
+            self.center + dir * self.config.flee_distance,
+            self.config.wall_margin,
+        )
     }
 }
 

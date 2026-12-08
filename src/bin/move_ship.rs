@@ -22,7 +22,7 @@ async fn main() {
 
         // Update ship
         for _ in 0..timestep.steps(get_frame_time() as f64) {
-            ship.movement(1.0);
+            ship.movement(1.0, 1.0);
         }
 
         // Render

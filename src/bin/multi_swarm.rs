@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use macroquad_viewplane_camera::ViewplaneCamera;
 
-use swarm_simulation::render::{draw_background_cover, draw_shots, draw_swarm};
+use swarm_simulation::render::{draw_background_cover, draw_shots, draw_swarm, draw_swarm_debug};
 use swarm_simulation::simulation::{Bounds, Simulation, SimulationConfig};
 use swarm_simulation::swarm::SwarmId;
 use swarm_simulation::timestep::FixedTimestep;
@@ -42,13 +42,15 @@ fn random_pos(bounds: &Bounds) -> Vec2 {
     )
 }
 
-fn random_edge_pos(bounds: &Bounds) -> Vec2 {
-    let edge = rand::gen_range(0, 4);
-    match edge {
-        0 => Vec2::new(rand::gen_range(bounds.min.x, bounds.max.x), bounds.min.y),
-        1 => Vec2::new(rand::gen_range(bounds.min.x, bounds.max.x), bounds.max.y),
-        2 => Vec2::new(bounds.min.x, rand::gen_range(bounds.min.y, bounds.max.y)),
-        _ => Vec2::new(bounds.max.x, rand::gen_range(bounds.min.y, bounds.max.y)),
+/// Random point along a random edge, pushed outward by `offset`
+fn random_outside_pos(bounds: &Bounds, offset: f32) -> Vec2 {
+    let x = rand::gen_range(bounds.min.x, bounds.max.x);
+    let y = rand::gen_range(bounds.min.y, bounds.max.y);
+    match rand::gen_range(0, 4) {
+        0 => Vec2::new(x, bounds.min.y - offset),
+        1 => Vec2::new(x, bounds.max.y + offset),
+        2 => Vec2::new(bounds.min.x - offset, y),
+        _ => Vec2::new(bounds.max.x + offset, y),
     }
 }
 
@@ -63,6 +65,7 @@ async fn main() {
     };
     let num_swarms = config.num_swarms;
     let max_ships = config.swarm.max_ships;
+    let swarm_scale = config.swarm.scale;
     let mut sim = Simulation::new(config, bounds);
 
     let mut colors: HashMap<SwarmId, Color> = HashMap::new();
@@ -78,15 +81,23 @@ async fn main() {
 
     let background_aspect = background.width() / background.height();
     let mut timestep = FixedTimestep::default();
+    let mut show_debug = true;
 
     loop {
         camera.set_viewport(0, 0, screen_width() as i32, screen_height() as i32);
         camera.handle_inputs();
 
-        // respawn swarms at map edges if below target count
+        if is_key_pressed(KeyCode::F1) {
+            show_debug = !show_debug;
+        }
+
+        // respawn swarms outside the map if below target count
         while sim.swarms().len() < num_swarms {
             let num_ships = rand::gen_range(MIN_SHIPS, max_ships);
-            sim.spawn_swarm(random_edge_pos(sim.bounds()), num_ships);
+            let offset = swarm_scale * (num_ships as f32).sqrt() + SPAWN_MARGIN;
+            let pos = random_outside_pos(sim.bounds(), offset);
+            let target = random_pos(sim.bounds());
+            sim.spawn_swarm_entering(pos, target, num_ships);
         }
 
         for swarm in sim.swarms() {
@@ -116,6 +127,9 @@ async fn main() {
 
         for swarm in sim.swarms() {
             draw_swarm(swarm, colors[&swarm.id]);
+            if show_debug {
+                draw_swarm_debug(swarm, colors[&swarm.id]);
+            }
         }
 
         draw_shots(&shots, |id| colors.get(&id).copied().unwrap_or(GRAY));

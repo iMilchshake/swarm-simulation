@@ -35,6 +35,14 @@ impl Bounds {
         }
     }
 
+    pub fn center(&self) -> Vec2 {
+        (self.min + self.max) / 2.0
+    }
+
+    pub fn contains(&self, pos: Vec2) -> bool {
+        pos.cmpge(self.min).all() && pos.cmple(self.max).all()
+    }
+
     pub fn clamp_with_margin(&self, pos: Vec2, margin: f32) -> Vec2 {
         pos.clamp(
             self.min + Vec2::splat(margin),
@@ -84,6 +92,15 @@ impl Simulation {
         self.swarms.len() - 1
     }
 
+    /// Spawn a swarm at `pos` that flies towards `target` at max speed
+    pub fn spawn_swarm_entering(&mut self, pos: Vec2, target: Vec2, num_ships: u32) -> usize {
+        let idx = self.spawn_swarm(pos, num_ships);
+        let swarm = &mut self.swarms[idx];
+        swarm.set_target(target);
+        swarm.launch((target - pos).normalize_or_zero());
+        idx
+    }
+
     /// Get other swarms within vision range with their distances, sorted by distance
     pub fn get_swarms_in_range(&self, swarm_idx: usize) -> Vec<(&Swarm, f32)> {
         let swarm = &self.swarms[swarm_idx];
@@ -114,7 +131,7 @@ impl Simulation {
         // Phase 2: Apply decisions
         for (swarm, decision) in self.swarms.iter_mut().zip(decisions) {
             if let Some(d) = decision {
-                swarm.set_target(d.target);
+                swarm.apply(d);
             }
         }
 

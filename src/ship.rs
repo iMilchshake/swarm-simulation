@@ -92,13 +92,15 @@ impl Ship {
         self.target_pos = pos;
     }
 
+    /// `speed_factor` caps the approach speed at that fraction of max speed.
+    ///
     /// TODO: right now ships just accelerate in the direction of target,
     /// or break by decelerating in the opposite direction of velocity
     /// this is not optimal and could lead to ships not reaching their
     /// destination optimally -> gotta investiage :)
     /// A smarter solution would allow to determine a smart acceleration
     /// vector that leads to the optimal / shortest path to the target
-    pub fn movement(&mut self, accel_factor: f32) {
+    pub fn movement(&mut self, accel_factor: f32, speed_factor: f32) {
         let to_target = self.target_pos - self.pos;
         let dist = to_target.length();
         let speed = self.vel.length();
@@ -124,7 +126,7 @@ impl Ship {
 
         // Max safe approach speed
         let v_max = -max_decel + (max_decel * max_decel + 2.0 * max_decel * dist).sqrt();
-        let v_max = v_max.min(self.config.max_speed);
+        let v_max = v_max.min(self.config.max_speed * speed_factor);
 
         // Desired velocity: toward target at v_max speed
         let desired_vel = dir_to_target * v_max;
