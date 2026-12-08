@@ -26,7 +26,7 @@ pub struct ShipConfig {
     pub max_decel: f32,
     /// max range to lock onto enemy ship
     pub aim_range: f32,
-    /// delay after a shot in ticks
+    /// base lock time in ticks, before target speed scaling
     pub fire_delay: u32,
     /// lock time multiplier on fire_delay, scaled by target speed (1.0 = no extra, 5.0 = up to 5x at max speed)
     pub lock_time_factor: f32,
@@ -57,16 +57,20 @@ pub struct Ship {
     pub health: u32,
     pub config: Rc<ShipConfig>,
 
-    /// current lock-on target
-    pub lock_target: Option<ShipId>,
-    /// ticks spent locking onto current target
-    pub lock_progress: u32,
+    pub lock: Lock,
     /// set to target position on the tick a shot fires (for rendering)
     pub fired_at: Option<Vec2>,
+}
+
+#[derive(Default)]
+pub struct Lock {
+    pub target: Option<ShipId>,
+    /// ticks spent locking onto current target
+    pub progress: u32,
     /// position of current lock target (for rendering lock-on line)
-    pub lock_target_pos: Option<Vec2>,
+    pub target_pos: Option<Vec2>,
     /// total ticks needed to complete lock (for rendering progress)
-    pub lock_time: u32,
+    pub time: u32,
 }
 
 impl Ship {
@@ -78,11 +82,8 @@ impl Ship {
             target_pos: pos,
             health: config.health,
             config,
-            lock_target: None,
-            lock_progress: 0,
+            lock: Lock::default(),
             fired_at: None,
-            lock_target_pos: None,
-            lock_time: 0,
         }
     }
 

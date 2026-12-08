@@ -1,22 +1,23 @@
 use glam::Vec2;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::ship::{Ship, ShipConfig, ShipId};
 use crate::swarm::{Swarm, SwarmConfig, SwarmDecision};
 
 pub struct SimulationConfig {
-    /// maximum number of swarms in the simulation
-    pub max_swarms: u32,
-
-    // initial number of swarms
-    pub init_swarms: u32,
+    /// number of swarms the caller keeps alive
+    pub num_swarms: usize,
+    pub swarm: SwarmConfig,
+    pub ship: ShipConfig,
 }
 
 impl Default for SimulationConfig {
     fn default() -> Self {
         SimulationConfig {
-            max_swarms: 10,
-            init_swarms: 2,
+            num_swarms: 15,
+            swarm: SwarmConfig::default(),
+            ship: ShipConfig::default(),
         }
     }
 }
@@ -34,48 +35,16 @@ impl Bounds {
         }
     }
 
-    pub fn clamp(&self, pos: Vec2) -> Vec2 {
-        pos.clamp(self.min, self.max)
-    }
-
     pub fn clamp_with_margin(&self, pos: Vec2, margin: f32) -> Vec2 {
         pos.clamp(
             self.min + Vec2::splat(margin),
             self.max - Vec2::splat(margin),
         )
     }
-
-    /// Returns a vector pointing away from nearby walls, with strength based on proximity.
-    /// Handles corners by combining repulsion from multiple walls.
-    pub fn wall_avoidance(&self, pos: Vec2, detect_range: f32) -> Vec2 {
-        let left_dist = pos.x - self.min.x;
-        let top_dist = pos.y - self.min.y;
-        let right_dist = self.max.x - pos.x;
-        let bot_dist = self.max.y - pos.y;
-
-        let mut avoidance = Vec2::ZERO;
-
-        // Add repulsion from each wall based on proximity
-        if left_dist < detect_range {
-            avoidance.x += 1.0 - (left_dist / detect_range);
-        }
-        if right_dist < detect_range {
-            avoidance.x -= 1.0 - (right_dist / detect_range);
-        }
-        if top_dist < detect_range {
-            avoidance.y += 1.0 - (top_dist / detect_range);
-        }
-        if bot_dist < detect_range {
-            avoidance.y -= 1.0 - (bot_dist / detect_range);
-        }
-
-        avoidance
-    }
 }
 
 pub struct Simulation {
     swarms: Vec<Swarm>,
-    config: SimulationConfig,
     ship_config: Rc<ShipConfig>,
     swarm_config: Rc<SwarmConfig>,
     bounds: Bounds,
@@ -83,18 +52,10 @@ pub struct Simulation {
 
 impl Simulation {
     pub fn new(config: SimulationConfig, bounds: Bounds) -> Simulation {
-        // TODO: replace with input configs
-        let ship_config = Rc::new(ShipConfig::default());
-        let swarm_config = Rc::new(SwarmConfig::default());
-
         Simulation {
             swarms: vec![],
-            config: SimulationConfig {
-                max_swarms: config.max_swarms,
-                init_swarms: config.init_swarms,
-            },
-            ship_config,
-            swarm_config,
+            ship_config: Rc::new(config.ship),
+            swarm_config: Rc::new(config.swarm),
             bounds,
         }
     }
@@ -119,7 +80,7 @@ impl Simulation {
         self.swarms.len() - 1
     }
 
-    /// Get swarm indices, positions, and distances within vision range, sorted by distance
+    /// Get other swarms within vision range with their distances, sorted by distance
     pub fn get_swarms_in_range(&self, swarm_idx: usize) -> Vec<(&Swarm, f32)> {
         let swarm = &self.swarms[swarm_idx];
         let range_sq = self.swarm_config.vision_range * self.swarm_config.vision_range;
@@ -135,7 +96,7 @@ impl Simulation {
             }
         }
 
-        in_range.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+        in_range.sort_by(|a, b| a.1.total_cmp(&b.1));
         in_range
     }
 
@@ -143,13 +104,13 @@ impl Simulation {
     pub fn step(&mut self) {
         // Phase 1: Collect decisions (read-only)
         let decisions: Vec<Option<SwarmDecision>> = (0..self.swarms.len())
-            .map(|idx| self.swarms[idx].decide(self, idx))
+            .map(|idx| self.swarms[idx].decide(&self.get_swarms_in_range(idx), &self.bounds))
             .collect();
 
         // Phase 2: Apply decisions
         for (swarm, decision) in self.swarms.iter_mut().zip(decisions) {
             if let Some(d) = decision {
-                swarm.apply_decision(&d);
+                swarm.set_target(d.target);
             }
         }
 
@@ -176,14 +137,13 @@ impl Simulation {
             all_hits.extend(hits);
         }
 
-        // apply damage
-        for hit_id in &all_hits {
-            for swarm in &mut self.swarms {
-                for (ship, _) in &mut swarm.ships {
-                    if ship.id == *hit_id {
-                        ship.health = ship.health.saturating_sub(1);
-                    }
-                }
+        let mut hit_counts: HashMap<ShipId, u32> = HashMap::new();
+        for hit_id in all_hits {
+            *hit_counts.entry(hit_id).or_default() += 1;
+        }
+        for (ship, _) in self.swarms.iter_mut().flat_map(|s| s.ships.iter_mut()) {
+            if let Some(hits) = hit_counts.get(&ship.id) {
+                ship.health = ship.health.saturating_sub(*hits);
             }
         }
 

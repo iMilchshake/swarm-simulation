@@ -10,12 +10,15 @@ const NUM_SWARMS: usize = 15;
 const MAP_WIDTH: f32 = 1980.;
 const MAP_HEIGHT: f32 = 1980.;
 const SIM_FRAME_TIME: f64 = 1. / 60.;
+const SPAWN_MARGIN: f32 = 100.;
+const MIN_SHIPS: u32 = 2;
+const BACKGROUND_ASPECT: f32 = 16. / 9.;
 
 fn window_conf() -> Conf {
     Conf {
         window_title: "Multi Swarm".to_owned(),
         platform: Platform {
-            swap_interval: Some(1), // -1 = adaptive vsync
+            swap_interval: Some(1), // vsync on
             ..Default::default()
         },
         ..Default::default()
@@ -37,8 +40,8 @@ fn generate_colors(n: usize) -> Vec<Color> {
 
 fn random_pos(bounds: &Bounds) -> Vec2 {
     Vec2::new(
-        rand::gen_range(100.0, bounds.max.x - 100.0),
-        rand::gen_range(100.0, bounds.max.y - 100.0),
+        rand::gen_range(SPAWN_MARGIN, bounds.max.x - SPAWN_MARGIN),
+        rand::gen_range(SPAWN_MARGIN, bounds.max.y - SPAWN_MARGIN),
     )
 }
 
@@ -57,16 +60,22 @@ async fn main() {
     let bounds = Bounds::new(MAP_WIDTH, MAP_HEIGHT);
     let mut camera = ViewplaneCamera::new(MAP_WIDTH, MAP_HEIGHT);
 
-    let mut sim = Simulation::new(SimulationConfig::default(), bounds);
+    let config = SimulationConfig {
+        num_swarms: NUM_SWARMS,
+        ..Default::default()
+    };
+    let num_swarms = config.num_swarms;
+    let max_ships = config.swarm.max_ships;
+    let mut sim = Simulation::new(config, bounds);
 
-    let mut colors = generate_colors(NUM_SWARMS);
+    let mut colors = generate_colors(num_swarms);
 
     let background = load_texture("assets/backgrounds/space_background1.png")
         .await
         .unwrap();
 
-    for _ in 0..NUM_SWARMS {
-        let num_ships = rand::gen_range(2, 30);
+    for _ in 0..num_swarms {
+        let num_ships = rand::gen_range(MIN_SHIPS, max_ships);
         sim.spawn_swarm(random_pos(sim.bounds()), num_ships);
     }
 
@@ -77,8 +86,8 @@ async fn main() {
         camera.handle_inputs();
 
         // respawn swarms at map edges if below target count
-        while sim.swarms().len() < NUM_SWARMS {
-            let num_ships = rand::gen_range(2, 30);
+        while sim.swarms().len() < num_swarms {
+            let num_ships = rand::gen_range(MIN_SHIPS, max_ships);
             sim.spawn_swarm(random_edge_pos(sim.bounds()), num_ships);
             colors.push(generate_colors(1)[0]);
         }
@@ -92,7 +101,7 @@ async fn main() {
 
         clear_background(WHITE);
 
-        draw_background_cover(&background, 16. / 9.);
+        draw_background_cover(&background, BACKGROUND_ASPECT);
 
         camera.apply();
 
@@ -100,8 +109,8 @@ async fn main() {
         draw_rectangle_lines(
             bounds.min.x,
             bounds.min.y,
-            bounds.max.x,
-            bounds.max.y,
+            bounds.max.x - bounds.min.x,
+            bounds.max.y - bounds.min.y,
             4.0,
             BLACK,
         );

@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use crate::repulsion::RepulsionMap;
 use crate::ship::{Ship, ShipConfig, ShipId};
-use crate::simulation::Simulation;
+use crate::simulation::Bounds;
 
 const GOLDEN_ANGLE: f32 = 2.399_963_1;
 
@@ -22,6 +22,30 @@ pub struct SwarmConfig {
 
     /// minimum accel/decel multiplier at max swarm size (1.0 = no penalty, 0.4 = 40% accel at max_ships)
     pub min_accel_factor: f32,
+
+    /// angular spread of enemy repulsion in radians (~45 degrees)
+    pub enemy_sigma: f32,
+
+    /// angular spread of wall repulsion in radians
+    pub wall_sigma: f32,
+
+    /// angular spread of the penalty against reversing direction
+    pub velocity_sigma: f32,
+
+    /// distance at which walls start repelling
+    pub wall_detect_range: f32,
+
+    /// distance of the flee target from the swarm center
+    pub flee_distance: f32,
+
+    /// minimum distance of the flee target to the bounds
+    pub wall_margin: f32,
+
+    /// strength of the penalty against reversing direction
+    pub velocity_penalty_strength: f32,
+
+    /// other swarms must be at least this much smaller to be considered prey
+    pub prey_size_difference: u32,
 }
 
 impl Default for SwarmConfig {
@@ -31,6 +55,14 @@ impl Default for SwarmConfig {
             scale: 10.0,
             vision_range: 500.0,
             min_accel_factor: 0.5,
+            enemy_sigma: 0.8,
+            wall_sigma: 0.5,
+            velocity_sigma: 1.0,
+            wall_detect_range: 150.0,
+            flee_distance: 400.0,
+            wall_margin: 50.0,
+            velocity_penalty_strength: 0.3,
+            prey_size_difference: 5,
         }
     }
 }
@@ -54,7 +86,6 @@ pub struct Swarm {
 #[derive(Debug)]
 pub struct SwarmDecision {
     pub target: Vec2,
-    pub is_threat: bool,
 }
 
 impl Swarm {
@@ -113,76 +144,24 @@ impl Swarm {
     pub fn fight(&mut self, enemies: &[&Ship]) -> Vec<ShipId> {
         let mut hits: Vec<ShipId> = Vec::new();
 
-        // count how many of our ships already target each enemy
         let mut targeted_count: HashMap<ShipId, u32> = HashMap::new();
         for (ship, _) in self.ships.iter() {
-            if let Some(target_id) = ship.lock_target {
+            if let Some(target_id) = ship.lock.target {
                 *targeted_count.entry(target_id).or_default() += 1;
             }
         }
 
         for (ship, _) in &mut self.ships {
             ship.fired_at = None;
-            ship.lock_target_pos = None;
+            ship.lock.target_pos = None;
 
-            // validate existing lock
-            if let Some(target_id) = ship.lock_target {
-                let target = enemies.iter().find(|enemy| enemy.id == target_id);
-
-                let valid = target
-                    .is_some_and(|target| ship.pos.distance(target.pos) <= ship.config.aim_range);
-
-                if !valid {
-                    *targeted_count.entry(target_id).or_default() =
-                        targeted_count.get(&target_id).unwrap_or(&1) - 1;
-                    ship.lock_target = None;
-                    ship.lock_progress = 0;
+            match validate_lock(ship, enemies, &mut targeted_count) {
+                Some(target) => {
+                    if progress_lock(ship, target, &mut targeted_count) {
+                        hits.push(target.id);
+                    }
                 }
-            }
-
-            // progress existing lock or fire
-            if let Some(target_id) = ship.lock_target {
-                let target = enemies.iter().find(|enemy| enemy.id == target_id).unwrap();
-                ship.lock_target_pos = Some(target.pos);
-                ship.lock_progress += 1;
-
-                let speed_ratio = target.speed() / ship.config.max_speed;
-                let multiplier = 1.0 + speed_ratio * (ship.config.lock_time_factor - 1.0);
-                let lock_time = (ship.config.fire_delay as f32 * multiplier) as u32;
-                ship.lock_time = lock_time;
-
-                if ship.lock_progress >= lock_time {
-                    ship.fired_at = Some(target.pos);
-                    hits.push(target_id);
-
-                    // reset lock after firing
-                    *targeted_count.entry(target_id).or_default() =
-                        targeted_count.get(&target_id).unwrap_or(&1) - 1;
-                    ship.lock_target = None;
-                    ship.lock_progress = 0;
-                }
-                continue;
-            }
-
-            // acquire new target: nearest enemy in range, not over-targeted
-            let best = enemies
-                .iter()
-                .filter(|enemy| {
-                    let dist = ship.pos.distance(enemy.pos);
-                    let count = targeted_count.get(&enemy.id).copied().unwrap_or(0);
-                    dist <= ship.config.aim_range && count < enemy.health
-                })
-                .min_by(|a, b| {
-                    let dist_a = ship.pos.distance_squared(a.pos);
-                    let dist_b = ship.pos.distance_squared(b.pos);
-                    dist_a.partial_cmp(&dist_b).unwrap()
-                });
-
-            if let Some(target) = best {
-                ship.lock_target = Some(target.id);
-                ship.lock_progress = 0;
-                ship.lock_target_pos = Some(target.pos);
-                *targeted_count.entry(target.id).or_default() += 1;
+                None => acquire_target(ship, enemies, &mut targeted_count),
             }
         }
 
@@ -214,27 +193,18 @@ impl Swarm {
         self.ships.len() as u32
     }
 
-    /// Make decisions based on the current simulation state
-    pub fn decide(&self, sim: &Simulation, self_idx: usize) -> Option<SwarmDecision> {
-        // Tunable constants
-        const ENEMY_SIGMA: f32 = 0.8; // ~45 degrees spread
-        const WALL_SIGMA: f32 = 0.5;
-        const VELOCITY_SIGMA: f32 = 1.0;
-        const WALL_DETECT_RANGE: f32 = 150.0;
-        const FLEE_DISTANCE: f32 = 400.0;
-        const WALL_MARGIN: f32 = 50.0;
-        const VELOCITY_PENALTY_STRENGTH: f32 = 0.3;
-        const PREY_SIZE_DIFFERENCE: u32 = 5; // must be this much smaller to be considered prey
-
-        let nearby_swarms = sim.get_swarms_in_range(self_idx);
-        let bounds = sim.bounds();
-
-        // Find if there are any threats and potential chase targets
+    /// Decide where to go, given the swarms in vision range
+    pub fn decide(
+        &self,
+        nearby_swarms: &[(&Swarm, f32)],
+        bounds: &Bounds,
+    ) -> Option<SwarmDecision> {
+        let config = &self.config;
         let mut chase_target: Option<Vec2> = None;
         let mut has_threat = false;
 
-        for (swarm, _dist) in &nearby_swarms {
-            if swarm.num_ships() + PREY_SIZE_DIFFERENCE >= self.num_ships() {
+        for (swarm, _dist) in nearby_swarms {
+            if swarm.num_ships() + config.prey_size_difference >= self.num_ships() {
                 has_threat = true;
             } else if chase_target.is_none() {
                 chase_target = Some(swarm.center);
@@ -244,42 +214,106 @@ impl Swarm {
         if has_threat {
             let mut repulsion = RepulsionMap::new();
 
-            for (enemy, dist) in &nearby_swarms {
+            for (enemy, dist) in nearby_swarms {
                 if enemy.num_ships() >= self.num_ships() {
                     let angle = (enemy.center - self.center).to_angle();
-                    // scale strength by ship count ratio and inverse distance TODO: is this good?
+                    // scale strength by ship count ratio and inverse distance
                     let ship_ratio = enemy.num_ships() as f32 / self.num_ships().max(1) as f32;
                     let dist_factor = 1.0 - (dist / self.config.vision_range).min(1.0);
                     let strength = ship_ratio * dist_factor;
-                    repulsion.add_repulsor(angle, strength, ENEMY_SIGMA);
+                    repulsion.add_repulsor(angle, strength, config.enemy_sigma);
                 }
             }
-            repulsion.add_wall_repulsion(self.center, bounds, WALL_DETECT_RANGE, WALL_SIGMA);
+            repulsion.add_wall_repulsion(
+                self.center,
+                bounds,
+                config.wall_detect_range,
+                config.wall_sigma,
+            );
             repulsion.add_velocity_penalty(
                 self.velocity,
-                VELOCITY_PENALTY_STRENGTH,
-                VELOCITY_SIGMA,
+                config.velocity_penalty_strength,
+                config.velocity_sigma,
             );
 
             let best_angle = repulsion.best_angle();
             let flee_dir = Vec2::from_angle(best_angle);
-            let target =
-                bounds.clamp_with_margin(self.center + flee_dir * FLEE_DISTANCE, WALL_MARGIN);
+            let target = bounds.clamp_with_margin(
+                self.center + flee_dir * config.flee_distance,
+                config.wall_margin,
+            );
 
-            Some(SwarmDecision {
-                target,
-                is_threat: true,
-            })
+            Some(SwarmDecision { target })
         } else {
-            chase_target.map(|target| SwarmDecision {
-                target,
-                is_threat: false,
-            })
+            chase_target.map(|target| SwarmDecision { target })
         }
     }
+}
 
-    /// Apply a decision to this swarm
-    pub fn apply_decision(&mut self, decision: &SwarmDecision) {
-        self.set_target(decision.target);
+fn find_enemy<'a>(enemies: &[&'a Ship], id: ShipId) -> Option<&'a Ship> {
+    enemies.iter().find(|enemy| enemy.id == id).copied()
+}
+
+fn release_target(counts: &mut HashMap<ShipId, u32>, id: ShipId) {
+    *counts.entry(id).or_insert(1) -= 1;
+}
+
+/// Drops the lock if its target is gone or out of range, else returns the target.
+fn validate_lock<'a>(
+    ship: &mut Ship,
+    enemies: &[&'a Ship],
+    counts: &mut HashMap<ShipId, u32>,
+) -> Option<&'a Ship> {
+    let target_id = ship.lock.target?;
+    let target = find_enemy(enemies, target_id)
+        .filter(|target| ship.pos.distance(target.pos) <= ship.config.aim_range);
+
+    if target.is_none() {
+        release_target(counts, target_id);
+        ship.lock.target = None;
+        ship.lock.progress = 0;
+    }
+    target
+}
+
+/// Advances the lock on `target`. Returns true if the ship fired.
+fn progress_lock(ship: &mut Ship, target: &Ship, counts: &mut HashMap<ShipId, u32>) -> bool {
+    ship.lock.target_pos = Some(target.pos);
+    ship.lock.progress += 1;
+
+    let speed_ratio = target.speed() / ship.config.max_speed;
+    let multiplier = 1.0 + speed_ratio * (ship.config.lock_time_factor - 1.0);
+    ship.lock.time = (ship.config.fire_delay as f32 * multiplier) as u32;
+
+    let fired = ship.lock.progress >= ship.lock.time;
+    if fired {
+        ship.fired_at = Some(target.pos);
+        release_target(counts, target.id);
+        ship.lock.target = None;
+        ship.lock.progress = 0;
+    }
+    fired
+}
+
+/// Locks onto the nearest enemy in range that is not over-targeted.
+fn acquire_target(ship: &mut Ship, enemies: &[&Ship], counts: &mut HashMap<ShipId, u32>) {
+    let best = enemies
+        .iter()
+        .filter(|enemy| {
+            let dist = ship.pos.distance(enemy.pos);
+            let count = counts.get(&enemy.id).copied().unwrap_or(0);
+            dist <= ship.config.aim_range && count < enemy.health
+        })
+        .min_by(|a, b| {
+            let dist_a = ship.pos.distance_squared(a.pos);
+            let dist_b = ship.pos.distance_squared(b.pos);
+            dist_a.total_cmp(&dist_b)
+        });
+
+    if let Some(target) = best {
+        ship.lock.target = Some(target.id);
+        ship.lock.progress = 0;
+        ship.lock.target_pos = Some(target.pos);
+        *counts.entry(target.id).or_default() += 1;
     }
 }

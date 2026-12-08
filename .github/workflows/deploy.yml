@@ -29,12 +29,14 @@ jobs:
 
       - name: Prepare deploy directory
         run: |
-          cp target/wasm32-unknown-unknown/release/multi_swarm.wasm wasm/
-          cp -r assets wasm/
+          mkdir dist
+          cp wasm/index.html wasm/mq_js_bundle.js dist/
+          cp target/wasm32-unknown-unknown/release/multi_swarm.wasm dist/
+          cp -r assets dist/
 
       - uses: actions/upload-pages-artifact@v3
         with:
-          path: wasm/
+          path: dist/
 
   deploy:
     needs: build
