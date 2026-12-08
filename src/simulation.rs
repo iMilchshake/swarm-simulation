@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::ship::{Ship, ShipConfig, ShipId};
-use crate::swarm::{Swarm, SwarmConfig, SwarmDecision};
+use crate::swarm::{Shot, Swarm, SwarmConfig, SwarmDecision, SwarmId};
 
 pub struct SimulationConfig {
     /// number of swarms the caller keeps alive
@@ -48,12 +48,14 @@ pub struct Simulation {
     ship_config: Rc<ShipConfig>,
     swarm_config: Rc<SwarmConfig>,
     bounds: Bounds,
+    next_swarm_id: SwarmId,
 }
 
 impl Simulation {
     pub fn new(config: SimulationConfig, bounds: Bounds) -> Simulation {
         Simulation {
             swarms: vec![],
+            next_swarm_id: 0,
             ship_config: Rc::new(config.ship),
             swarm_config: Rc::new(config.swarm),
             bounds,
@@ -71,11 +73,13 @@ impl Simulation {
     /// Spawn a new swarm at the given position, returns its index
     pub fn spawn_swarm(&mut self, pos: Vec2, num_ships: u32) -> usize {
         let swarm = Swarm::spawn(
+            self.next_swarm_id,
             pos,
             num_ships,
             Rc::clone(&self.swarm_config),
             Rc::clone(&self.ship_config),
         );
+        self.next_swarm_id += 1;
         self.swarms.push(swarm);
         self.swarms.len() - 1
     }
@@ -100,8 +104,8 @@ impl Simulation {
         in_range
     }
 
-    /// Perform one update of the simulation
-    pub fn step(&mut self) {
+    /// Perform one update of the simulation, returns the shots fired
+    pub fn step(&mut self) -> Vec<Shot> {
         // Phase 1: Collect decisions (read-only)
         let decisions: Vec<Option<SwarmDecision>> = (0..self.swarms.len())
             .map(|idx| self.swarms[idx].decide(&self.get_swarms_in_range(idx), &self.bounds))
@@ -121,6 +125,7 @@ impl Simulation {
 
         // Phase 4: Combat, each swarm fights nearby enemy ships
         let mut all_hits: Vec<ShipId> = Vec::new();
+        let mut shots: Vec<Shot> = Vec::new();
 
         for swarm_idx in 0..self.swarms.len() {
             let (before, rest) = self.swarms.split_at_mut(swarm_idx);
@@ -133,8 +138,10 @@ impl Simulation {
                 .flat_map(|s| s.ships.iter().map(|(ship, _)| ship))
                 .collect();
 
-            let hits = swarm.fight(&enemies);
-            all_hits.extend(hits);
+            for (hit_id, shot) in swarm.fight(&enemies) {
+                all_hits.push(hit_id);
+                shots.push(shot);
+            }
         }
 
         let mut hit_counts: HashMap<ShipId, u32> = HashMap::new();
@@ -154,5 +161,7 @@ impl Simulation {
 
         // cleanup dead swarms
         self.swarms.retain(|s| !s.ships.is_empty());
+
+        shots
     }
 }

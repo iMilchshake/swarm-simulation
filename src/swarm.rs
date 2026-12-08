@@ -9,6 +9,16 @@ use crate::simulation::Bounds;
 
 const GOLDEN_ANGLE: f32 = 2.399_963_1;
 
+pub type SwarmId = u32;
+
+/// A shot fired during one simulation step (for rendering).
+#[derive(Clone, Copy, Debug)]
+pub struct Shot {
+    pub from: Vec2,
+    pub to: Vec2,
+    pub swarm: SwarmId,
+}
+
 #[derive(Clone)]
 pub struct SwarmConfig {
     /// maximum number of ships in a swarm
@@ -72,15 +82,15 @@ impl Default for SwarmConfig {
 /// the Swarms target position.
 /// The swarms own position is the average position of all ships
 pub struct Swarm {
+    pub id: SwarmId,
     /// keeps track of all ships and their **relative** position to swarm's target position
     pub ships: Vec<(Ship, Vec2)>,
     pub target_pos: Vec2,
     pub direction: f32,
     pub center: Vec2,
     pub config: Rc<SwarmConfig>,
-    /// Track current movement velocity for momentum penalty
+    /// Mean ship velocity per tick, used for momentum penalty
     pub velocity: Vec2,
-    prev_center: Vec2,
 }
 
 #[derive(Debug)]
@@ -91,6 +101,7 @@ pub struct SwarmDecision {
 impl Swarm {
     /// Spawn a new swarm with n ships at a given location
     pub fn spawn(
+        id: SwarmId,
         pos: Vec2,
         num_ships: u32,
         swarm_config: Rc<SwarmConfig>,
@@ -111,13 +122,13 @@ impl Swarm {
         }
 
         Swarm {
+            id,
             ships,
             target_pos: pos,
             center: pos,
             direction: 0.0,
             config: swarm_config,
             velocity: Vec2::ZERO,
-            prev_center: pos,
         }
     }
 
@@ -140,9 +151,9 @@ impl Swarm {
     }
 
     /// Each ship locks onto the nearest enemy in aim_range, fires after a
-    /// delay that scales with enemy speed. Returns IDs of enemies that were hit.
-    pub fn fight(&mut self, enemies: &[&Ship]) -> Vec<ShipId> {
-        let mut hits: Vec<ShipId> = Vec::new();
+    /// delay that scales with enemy speed. Returns the shots fired with the hit enemy's ID.
+    pub fn fight(&mut self, enemies: &[&Ship]) -> Vec<(ShipId, Shot)> {
+        let mut hits = Vec::new();
 
         let mut targeted_count: HashMap<ShipId, u32> = HashMap::new();
         for (ship, _) in self.ships.iter() {
@@ -152,13 +163,12 @@ impl Swarm {
         }
 
         for (ship, _) in &mut self.ships {
-            ship.fired_at = None;
             ship.lock.target_pos = None;
 
             match validate_lock(ship, enemies, &mut targeted_count) {
                 Some(target) => {
-                    if progress_lock(ship, target, &mut targeted_count) {
-                        hits.push(target.id);
+                    if let Some(shot) = progress_lock(ship, target, self.id, &mut targeted_count) {
+                        hits.push((target.id, shot));
                     }
                 }
                 None => acquire_target(ship, enemies, &mut targeted_count),
@@ -171,7 +181,7 @@ impl Swarm {
     pub fn movement(&mut self) {
         let num_ships = self.ships.len() as f32;
         let max_ships = self.config.max_ships as f32;
-        let occupancy_ratio = (num_ships - 1.0) / (max_ships - 1.0).max(1.0);
+        let occupancy_ratio = ((num_ships - 1.0) / (max_ships - 1.0).max(1.0)).clamp(0.0, 1.0);
         let accel_factor =
             (1.0 - occupancy_ratio) + (self.config.min_accel_factor * occupancy_ratio);
 
@@ -182,11 +192,17 @@ impl Swarm {
 
     pub fn finalize(&mut self) {
         self.ships.retain(|(ship, _)| ship.health > 0);
-        let new_center =
-            self.ships.iter().map(|(s, _)| s.pos).sum::<Vec2>() / self.ships.len() as f32;
-        self.velocity = new_center - self.prev_center;
-        self.prev_center = self.center;
-        self.center = new_center;
+        if self.ships.is_empty() {
+            return;
+        }
+        let count = self.ships.len() as f32;
+        self.center = self.ships.iter().map(|(s, _)| s.pos).sum::<Vec2>() / count;
+        self.velocity = self.ships.iter().map(|(s, _)| s.vel).sum::<Vec2>() / count;
+    }
+
+    /// Enemy is dangerous if it is not clearly smaller than this swarm
+    fn is_threat(&self, enemy: &Swarm) -> bool {
+        enemy.num_ships() + self.config.prey_size_difference >= self.num_ships()
     }
 
     pub fn num_ships(&self) -> u32 {
@@ -204,7 +220,7 @@ impl Swarm {
         let mut has_threat = false;
 
         for (swarm, _dist) in nearby_swarms {
-            if swarm.num_ships() + config.prey_size_difference >= self.num_ships() {
+            if self.is_threat(swarm) {
                 has_threat = true;
             } else if chase_target.is_none() {
                 chase_target = Some(swarm.center);
@@ -215,7 +231,7 @@ impl Swarm {
             let mut repulsion = RepulsionMap::new();
 
             for (enemy, dist) in nearby_swarms {
-                if enemy.num_ships() >= self.num_ships() {
+                if self.is_threat(enemy) {
                     let angle = (enemy.center - self.center).to_angle();
                     // scale strength by ship count ratio and inverse distance
                     let ship_ratio = enemy.num_ships() as f32 / self.num_ships().max(1) as f32;
@@ -276,8 +292,13 @@ fn validate_lock<'a>(
     target
 }
 
-/// Advances the lock on `target`. Returns true if the ship fired.
-fn progress_lock(ship: &mut Ship, target: &Ship, counts: &mut HashMap<ShipId, u32>) -> bool {
+/// Advances the lock on `target`. Returns the shot if the ship fired.
+fn progress_lock(
+    ship: &mut Ship,
+    target: &Ship,
+    swarm: SwarmId,
+    counts: &mut HashMap<ShipId, u32>,
+) -> Option<Shot> {
     ship.lock.target_pos = Some(target.pos);
     ship.lock.progress += 1;
 
@@ -285,14 +306,17 @@ fn progress_lock(ship: &mut Ship, target: &Ship, counts: &mut HashMap<ShipId, u3
     let multiplier = 1.0 + speed_ratio * (ship.config.lock_time_factor - 1.0);
     ship.lock.time = (ship.config.fire_delay as f32 * multiplier) as u32;
 
-    let fired = ship.lock.progress >= ship.lock.time;
-    if fired {
-        ship.fired_at = Some(target.pos);
-        release_target(counts, target.id);
-        ship.lock.target = None;
-        ship.lock.progress = 0;
+    if ship.lock.progress < ship.lock.time {
+        return None;
     }
-    fired
+    release_target(counts, target.id);
+    ship.lock.target = None;
+    ship.lock.progress = 0;
+    Some(Shot {
+        from: ship.pos,
+        to: target.pos,
+        swarm,
+    })
 }
 
 /// Locks onto the nearest enemy in range that is not over-targeted.

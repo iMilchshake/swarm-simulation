@@ -1,18 +1,19 @@
 use macroquad::miniquad::conf::Platform;
 use macroquad::prelude::*;
+use std::collections::HashMap;
 
 use macroquad_viewplane_camera::ViewplaneCamera;
 
-use swarm_simulation::render::{draw_background_cover, draw_swarm};
+use swarm_simulation::render::{draw_background_cover, draw_shots, draw_swarm};
 use swarm_simulation::simulation::{Bounds, Simulation, SimulationConfig};
+use swarm_simulation::swarm::SwarmId;
+use swarm_simulation::timestep::FixedTimestep;
 
 const NUM_SWARMS: usize = 15;
 const MAP_WIDTH: f32 = 1980.;
 const MAP_HEIGHT: f32 = 1980.;
-const SIM_FRAME_TIME: f64 = 1. / 60.;
 const SPAWN_MARGIN: f32 = 100.;
 const MIN_SHIPS: u32 = 2;
-const BACKGROUND_ASPECT: f32 = 16. / 9.;
 
 fn window_conf() -> Conf {
     Conf {
@@ -25,17 +26,13 @@ fn window_conf() -> Conf {
     }
 }
 
-fn generate_colors(n: usize) -> Vec<Color> {
-    (0..n)
-        .map(|_| {
-            Color::new(
-                rand::gen_range(0.0, 1.0),
-                rand::gen_range(0.0, 1.0),
-                rand::gen_range(0.0, 1.0),
-                1.0,
-            )
-        })
-        .collect()
+fn random_color() -> Color {
+    Color::new(
+        rand::gen_range(0.0, 1.0),
+        rand::gen_range(0.0, 1.0),
+        rand::gen_range(0.0, 1.0),
+        1.0,
+    )
 }
 
 fn random_pos(bounds: &Bounds) -> Vec2 {
@@ -68,7 +65,7 @@ async fn main() {
     let max_ships = config.swarm.max_ships;
     let mut sim = Simulation::new(config, bounds);
 
-    let mut colors = generate_colors(num_swarms);
+    let mut colors: HashMap<SwarmId, Color> = HashMap::new();
 
     let background = load_texture("assets/backgrounds/space_background1.png")
         .await
@@ -79,7 +76,8 @@ async fn main() {
         sim.spawn_swarm(random_pos(sim.bounds()), num_ships);
     }
 
-    let mut sim_time_lag = 0.0;
+    let background_aspect = background.width() / background.height();
+    let mut timestep = FixedTimestep::default();
 
     loop {
         camera.set_viewport(0, 0, screen_width() as i32, screen_height() as i32);
@@ -89,19 +87,20 @@ async fn main() {
         while sim.swarms().len() < num_swarms {
             let num_ships = rand::gen_range(MIN_SHIPS, max_ships);
             sim.spawn_swarm(random_edge_pos(sim.bounds()), num_ships);
-            colors.push(generate_colors(1)[0]);
         }
 
-        // run simulation steps needed to catch up, but dont exceed target simulation speed
-        sim_time_lag += get_frame_time() as f64;
-        while sim_time_lag >= SIM_FRAME_TIME {
-            sim.step();
-            sim_time_lag -= SIM_FRAME_TIME;
+        for swarm in sim.swarms() {
+            colors.entry(swarm.id).or_insert_with(random_color);
+        }
+
+        let mut shots = Vec::new();
+        for _ in 0..timestep.steps(get_frame_time() as f64) {
+            shots.extend(sim.step());
         }
 
         clear_background(WHITE);
 
-        draw_background_cover(&background, BACKGROUND_ASPECT);
+        draw_background_cover(&background, background_aspect);
 
         camera.apply();
 
@@ -115,10 +114,14 @@ async fn main() {
             BLACK,
         );
 
-        for (i, swarm) in sim.swarms().iter().enumerate() {
-            let color = colors.get(i).copied().unwrap_or(GRAY);
-            draw_swarm(swarm, color);
+        for swarm in sim.swarms() {
+            draw_swarm(swarm, colors[&swarm.id]);
         }
+
+        draw_shots(&shots, |id| colors.get(&id).copied().unwrap_or(GRAY));
+
+        // shots of swarms destroyed this frame are drawn before pruning
+        colors.retain(|id, _| sim.swarms().iter().any(|swarm| swarm.id == *id));
 
         camera.reset_camera();
 

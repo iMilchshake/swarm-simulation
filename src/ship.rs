@@ -58,8 +58,6 @@ pub struct Ship {
     pub config: Rc<ShipConfig>,
 
     pub lock: Lock,
-    /// set to target position on the tick a shot fires (for rendering)
-    pub fired_at: Option<Vec2>,
 }
 
 #[derive(Default)]
@@ -83,7 +81,6 @@ impl Ship {
             health: config.health,
             config,
             lock: Lock::default(),
-            fired_at: None,
         }
     }
 

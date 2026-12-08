@@ -1,7 +1,7 @@
 use macroquad::prelude::*;
 
 use crate::ship::Ship;
-use crate::swarm::Swarm;
+use crate::swarm::{Shot, Swarm, SwarmId};
 
 const SHIP_SIZE: f32 = 10.0;
 const SHIP_MIN_SPEED: f32 = 0.001;
@@ -33,19 +33,8 @@ pub fn draw_ship(ship: &Ship, color: Color) {
 
     draw_triangle(pos + front, pos + back_left, pos + back_right, color);
 
-    // shot fired this tick: thick bright line
-    if let Some(target_pos) = ship.fired_at {
-        draw_line(
-            pos.x,
-            pos.y,
-            target_pos.x,
-            target_pos.y,
-            SHOT_LINE_WIDTH,
-            color.with_alpha(1.0),
-        );
-    }
     // lock-on in progress: alpha scales with lock progress
-    else if let Some(target_pos) = ship.lock.target_pos {
+    if let Some(target_pos) = ship.lock.target_pos {
         let progress = if ship.lock.time > 0 {
             ship.lock.progress as f32 / ship.lock.time as f32
         } else {
@@ -59,6 +48,20 @@ pub fn draw_ship(ship: &Ship, color: Color) {
             target_pos.y,
             LOCK_LINE_WIDTH,
             color.with_alpha(alpha),
+        );
+    }
+}
+
+pub fn draw_shots(shots: &[Shot], color_of: impl Fn(SwarmId) -> Color) {
+    for shot in shots {
+        let color = color_of(shot.swarm);
+        draw_line(
+            shot.from.x,
+            shot.from.y,
+            shot.to.x,
+            shot.to.y,
+            SHOT_LINE_WIDTH,
+            color,
         );
     }
 }

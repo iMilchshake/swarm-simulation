@@ -4,6 +4,7 @@ use std::rc::Rc;
 use swarm_simulation::render::draw_swarm;
 use swarm_simulation::ship::ShipConfig;
 use swarm_simulation::swarm::{Swarm, SwarmConfig};
+use swarm_simulation::timestep::FixedTimestep;
 
 #[macroquad::main("Move Swarm")]
 async fn main() {
@@ -11,7 +12,8 @@ async fn main() {
     let swarm_config = Rc::new(SwarmConfig::default());
 
     let start_pos = Vec2::new(screen_width() / 2.0, screen_height() / 2.0);
-    let mut swarm = Swarm::spawn(start_pos, 30, swarm_config, ship_config);
+    let mut swarm = Swarm::spawn(0, start_pos, 30, swarm_config, ship_config);
+    let mut timestep = FixedTimestep::default();
 
     loop {
         if is_mouse_button_pressed(MouseButton::Left) {
@@ -19,7 +21,9 @@ async fn main() {
             swarm.set_target(Vec2::new(mx, my));
         }
 
-        swarm.movement();
+        for _ in 0..timestep.steps(get_frame_time() as f64) {
+            swarm.movement();
+        }
 
         clear_background(WHITE);
         draw_swarm(&swarm, BLUE);
